@@ -21,24 +21,33 @@ import {
   X,
   Download,
   Search,
+  FileCode2,
+  FileSpreadsheet,
+  Check,
 } from 'lucide-react';
 import { CATALOG, WIRE_PALETTE, getWireHex } from './data/catalog';
 import {
+  GRID_SIZE,
   type Point,
   type CanvasComponent,
   type WireConnection,
+  type SpiceCsvRow,
   snap,
+  toGridCoord,
   calculateManhattanSegment,
   pointsToSmoothPath,
   getPinAbsoluteCoords,
   getWireRenderPoints,
   getConnectedPinSetForComponent,
+  buildSpiceCompilePayload,
   exportDiagramToPNG,
   exportNetlistTablePNG,
+  exportNetlistCSV,
+  downloadSpiceFile,
 } from './utils/routing';
 
-const STORAGE_KEY = 'iotrace_circuit_autosave_v4';
-const API_BASE_URL = 'http://127.0.0.1:8000';
+const STORAGE_KEY = 'iotrace_circuit_autosave_v5';
+const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000';
 
 interface AutoConnectQueueItem {
   fromCompId: string;
@@ -59,12 +68,16 @@ interface WiringSession {
 }
 export default function App() {
   // Viewport & Canvas state
-  const [pan, setPan] = useState<Point>({ x: 50, y: 40 });
+  const [pan, setPan] = useState<Point>({ x: 60, y: 60 });
   const [zoom, setZoom] = useState<number>(1.0);
   const [printMode, setPrintMode] = useState<boolean>(false);
   const [activeWireColor, setActiveWireColor] = useState<string>('red');
+  const [hoverGridCoord, setHoverGridCoord] = useState<{ gx: number; gy: number }>({
+    gx: 0,
+    gy: 0,
+  });
   const [bannerText, setBannerText] = useState<string>(
-    'Auto-Connect Block routes cleanly out of board bounds first. Shift+Drag to box select.'
+    'Strict 20px Graph Grid active. Click "Generate SPICE" in Netlist to compile.'
   );
 
   // Circuit Data & History
@@ -89,6 +102,17 @@ export default function App() {
   const [partSearch, setPartSearch] = useState<string>('');
   const [partCategory, setPartCategory] = useState<string>('all');
   const [isNetlistOpen, setIsNetlistOpen] = useState<boolean>(false);
+
+  // SPICE Netlist Modal State
+  const [isSpiceModalOpen, setIsSpiceModalOpen] = useState<boolean>(false);
+  const [spiceNetlistText, setSpiceNetlistText] = useState<string>('');
+  const [spiceCsvRows, setSpiceCsvRows] = useState<SpiceCsvRow[]>([]);
+  const [spiceStats, setSpiceStats] = useState<{ nodes: number; traces: number }>({
+    nodes: 0,
+    traces: 0,
+  });
+  const [spiceCopied, setSpiceCopied] = useState<boolean>(false);
+  const [isCompilingSpice, setIsCompilingSpice] = useState<boolean>(false);
 
   // Auto-Connect Modal State
   const [isAutoConnectOpen, setIsAutoConnectOpen] = useState<boolean>(false);
@@ -126,6 +150,7 @@ export default function App() {
     dragWireStarts: [],
     dragHandle: null,
   });
+
   // Sync circuit state with Python FastAPI backend & LocalStorage
   const syncCircuit = useCallback(
     async (comps: CanvasComponent[], wrs: WireConnection[]) => {
@@ -145,10 +170,56 @@ export default function App() {
           body: JSON.stringify({ components: comps, wires: wrs }),
         });
       } catch {
-        // Backend offline fallback: silent fail so local CAD remains 100% usable
+        // Backend offline fallback
       }
     },
     []
+  );
+
+  // Compile Strict SPICE Netlist & CSV Rows via Python FastAPI Engine
+  const handleGenerateSpiceNetlist = useCallback(
+    async (openModal = true) => {
+      if (components.length === 0) {
+        setBannerText('Add components to the grid before generating a SPICE netlist.');
+        return null;
+      }
+
+      setIsCompilingSpice(true);
+      try {
+        const payload = buildSpiceCompilePayload(components, wires);
+        const res = await fetch(`${API_BASE_URL}/api/generate-spice`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        setSpiceNetlistText(data.spice_netlist || '');
+        setSpiceCsvRows(data.csv_rows || []);
+        setSpiceStats({
+          nodes: data.total_nodes || 0,
+          traces: data.total_traces || 0,
+        });
+        if (openModal) {
+          setIsSpiceModalOpen(true);
+        }
+        setBannerText(
+          `Compiled SPICE netlist: ${data.total_nodes || 0} electrical nodes, ${
+            data.total_traces || 0
+          } traces.`
+        );
+        return data;
+      } catch (err) {
+        console.error('SPICE compilation failed:', err);
+        setBannerText(
+          'Python SPICE Engine offline — start uvicorn on port 8000 to compile SPICE netlists.'
+        );
+        return null;
+      } finally {
+        setIsCompilingSpice(false);
+      }
+    },
+    [components, wires]
   );
 
   const getSnapshot = useCallback(
@@ -186,7 +257,7 @@ export default function App() {
     document.body.classList.toggle('print-mode', printMode);
   }, [printMode]);
 
-  // Initial Load from LocalStorage or Default Demo Circuit
+  // Initial Load from LocalStorage or Default 20px-Aligned Demo Circuit
   useEffect(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
@@ -206,7 +277,7 @@ export default function App() {
       console.warn('Failed to parse saved circuit:', e);
     }
 
-    // Default Demo Circuit
+    // Default Demo Circuit snapped strictly to 20px grid lines
     const wemosId = 'comp_demo_wemos';
     const bpId = 'comp_demo_bp';
     const stepperId = 'comp_demo_step';
@@ -218,7 +289,7 @@ export default function App() {
         catalogId: 'wemos_d1_mini',
         customName: 'Wemos D1 Mini (ESP8266)',
         x: 60,
-        y: 240,
+        y: 220,
         rotation: 0,
       },
       {
@@ -226,23 +297,23 @@ export default function App() {
         catalogId: 'stm32_bluepill',
         customName: 'STM32 Blue Pill',
         x: 320,
-        y: 80,
+        y: 60,
         rotation: 0,
       },
       {
         id: stepperId,
         catalogId: 'stepper_28byj48',
         customName: '28BYJ-48 Stepper Motor',
-        x: 540,
-        y: 100,
+        x: 560,
+        y: 80,
         rotation: 0,
       },
       {
         id: kpId,
         catalogId: 'matrix_keypad_4x4',
         customName: '4x4 Matrix Keypad',
-        x: 520,
-        y: 450,
+        x: 560,
+        y: 420,
         rotation: 0,
       },
     ];
@@ -304,7 +375,7 @@ export default function App() {
     setBannerText(`Redo applied. (${future.length - 1} steps ahead)`);
   }, [future, getSnapshot, syncCircuit]);
 
-  // Spawn Component
+  // Spawn Component strictly on 20px grid lines
   const spawnComponent = (catalogId: string) => {
     const cat = CATALOG.find((c) => c.id === catalogId);
     if (!cat) return;
@@ -320,8 +391,8 @@ export default function App() {
       id: 'comp_' + Math.random().toString(36).substring(2, 9),
       catalogId,
       customName: cat.name,
-      x: snap(center.x - cat.width / 2, 10),
-      y: snap(center.y - cat.height / 2, 10),
+      x: snap(center.x - cat.width / 2, GRID_SIZE),
+      y: snap(center.y - cat.height / 2, GRID_SIZE),
       rotation: 0,
     };
 
@@ -425,8 +496,8 @@ export default function App() {
               }))
             : null,
         })),
-      originX: minX + 30,
-      originY: minY + 30,
+      originX: minX + 40,
+      originY: minY + 40,
     };
 
     setBannerText(
@@ -447,12 +518,12 @@ export default function App() {
     const mouse = lastMouseWorldRef.current;
     const originX =
       mouse && mouse.x > 0 && mouse.y > 0
-        ? snap(mouse.x, 10)
-        : snap(clip.originX, 10);
+        ? snap(mouse.x, GRID_SIZE)
+        : snap(clip.originX, GRID_SIZE);
     const originY =
       mouse && mouse.x > 0 && mouse.y > 0
-        ? snap(mouse.y, 10)
-        : snap(clip.originY, 10);
+        ? snap(mouse.y, GRID_SIZE)
+        : snap(clip.originY, GRID_SIZE);
 
     const newCompIds: string[] = [];
     const idMap: Record<number, string> = {};
@@ -494,8 +565,8 @@ export default function App() {
       });
     }
 
-    clip.originX += 30;
-    clip.originY += 30;
+    clip.originX += 40;
+    clip.originY += 40;
 
     const nextComps = [...components, ...addedComps];
     const nextWires = [...wires, ...addedWires];
@@ -505,7 +576,7 @@ export default function App() {
     setSelectedWireId(null);
     syncCircuit(nextComps, nextWires);
     setBannerText(
-      `Pasted ${newCompIds.length} component(s). Drag to move together.`
+      `Pasted ${newCompIds.length} component(s) onto 20px grid.`
     );
   }, [components, wires, pushHistory, syncCircuit]);
 
@@ -528,7 +599,7 @@ export default function App() {
         currentCandidate: null,
       });
       setBannerText(
-        `Wiring from: ${coords.compName} [${coords.name}]. Click on canvas to anchor 90° turns!`
+        `Wiring from: ${coords.compName} [${coords.name}] at Grid(${coords.gridX}, ${coords.gridY}). Click grid to turn 90°.`
       );
       return;
     }
@@ -536,7 +607,7 @@ export default function App() {
     if (wiring.fromComp === compId && wiring.fromPin === pinId) {
       setWiring(null);
       setBannerText(
-        'Click pin to wire. Multiple wires per pin allowed. Click canvas or drag to turn 90°.'
+        'Click pin to wire. Multiple wires per pin allowed. Click grid to turn 90°.'
       );
       return;
     }
@@ -575,7 +646,9 @@ export default function App() {
     setSelectedCompIds([]);
     setSelectedWireId(newWire.id);
     syncCircuit(components, nextWires);
-    setBannerText('Wire connected! Multiple traces to same pin active.');
+    setBannerText(
+      `Wire connected to ${coords.compName} [${coords.label}] at Grid(${coords.gridX}, ${coords.gridY})!`
+    );
   };
 
   // Auto-Connect Modal Handlers
@@ -618,7 +691,11 @@ export default function App() {
       color: acColor,
       label: `${fromMeta?.compName || 'Source'} [${
         fromMeta?.label || acFromPin
-      }] ➔ ${toMeta?.compName || 'Dest'} [${toMeta?.label || acToPin}]`,
+      }] (${fromMeta?.gridX ?? 0},${fromMeta?.gridY ?? 0}) ➔ ${
+        toMeta?.compName || 'Dest'
+      } [${toMeta?.label || acToPin}] (${toMeta?.gridX ?? 0},${
+        toMeta?.gridY ?? 0
+      })`,
     };
     setAcQueue((q) => [...q, item]);
     return item;
@@ -654,7 +731,7 @@ export default function App() {
       if (!fromCoord || !toCoord || !fromComp || !toComp || !fromCat || !toCat)
         return;
 
-      const outPad = 35 + idx * 10;
+      const outPad = 40 + idx * GRID_SIZE;
       const escapeX1 =
         fromCoord.x >= fromComp.x + fromCat.width / 2
           ? fromComp.x + fromCat.width + outPad
@@ -663,7 +740,7 @@ export default function App() {
         toCoord.x >= toComp.x + toCat.width / 2
           ? toComp.x + toCat.width + outPad
           : toComp.x - outPad;
-      const midY = snap((fromCoord.y + toCoord.y) / 2 + idx * 10, 10);
+      const midY = snap((fromCoord.y + toCoord.y) / 2 + idx * GRID_SIZE, GRID_SIZE);
 
       newWires.push({
         id: 'wire_' + Date.now() + '_' + idx,
@@ -672,10 +749,10 @@ export default function App() {
         color: item.color,
         manualWaypoints: [
           { x: fromCoord.x, y: fromCoord.y },
-          { x: snap(escapeX1, 10), y: fromCoord.y },
-          { x: snap(escapeX1, 10), y: midY },
-          { x: snap(escapeX2, 10), y: midY },
-          { x: snap(escapeX2, 10), y: toCoord.y },
+          { x: snap(escapeX1, GRID_SIZE), y: fromCoord.y },
+          { x: snap(escapeX1, GRID_SIZE), y: midY },
+          { x: snap(escapeX2, GRID_SIZE), y: midY },
+          { x: snap(escapeX2, GRID_SIZE), y: toCoord.y },
           { x: toCoord.x, y: toCoord.y },
         ],
       });
@@ -687,7 +764,7 @@ export default function App() {
     setIsAutoConnectOpen(false);
     syncCircuit(components, nextWires);
     setBannerText(
-      `Routed ${newWires.length} connection(s) cleanly outside board bounds!`
+      `Routed ${newWires.length} connection(s) along 20px grid lines!`
     );
   }, [
     acQueue,
@@ -697,11 +774,17 @@ export default function App() {
     pushHistory,
     syncCircuit,
   ]);
+
   // Global Mouse Move & Mouse Up Handlers
   useEffect(() => {
     const onMouseMove = (e: MouseEvent) => {
       const mouse = screenToWorld(e.clientX, e.clientY);
       lastMouseWorldRef.current = mouse;
+      setHoverGridCoord({
+        gx: toGridCoord(mouse.x),
+        gy: toGridCoord(mouse.y),
+      });
+
       const inter = interactionRef.current;
 
       if (inter.isMarquee) {
@@ -734,7 +817,9 @@ export default function App() {
           prev.map((w) => {
             if (w.id !== wireId || !w.manualWaypoints) return w;
             const copy = w.manualWaypoints.map((pt, i) =>
-              i === index ? { x: snap(mouse.x, 10), y: snap(mouse.y, 10) } : pt
+              i === index
+                ? { x: snap(mouse.x, GRID_SIZE), y: snap(mouse.y, GRID_SIZE) }
+                : pt
             );
             return { ...w, manualWaypoints: copy };
           })
@@ -743,13 +828,19 @@ export default function App() {
       }
 
       if (inter.isDraggingGroup) {
-        const dx = snap(mouse.x - inter.dragStartMouse.x, 10);
-        const dy = snap(mouse.y - inter.dragStartMouse.y, 10);
+        const dx = snap(mouse.x - inter.dragStartMouse.x, GRID_SIZE);
+        const dy = snap(mouse.y - inter.dragStartMouse.y, GRID_SIZE);
 
         setComponents((prev) =>
           prev.map((c) => {
             const start = inter.dragCompStarts.find((s) => s.id === c.id);
-            return start ? { ...c, x: start.startX + dx, y: start.startY + dy } : c;
+            return start
+              ? {
+                  ...c,
+                  x: snap(start.startX + dx, GRID_SIZE),
+                  y: snap(start.startY + dy, GRID_SIZE),
+                }
+              : c;
           })
         );
 
@@ -761,8 +852,8 @@ export default function App() {
                 return {
                   ...w,
                   manualWaypoints: wStart.points.map((pt) => ({
-                    x: pt.x + dx,
-                    y: pt.y + dy,
+                    x: snap(pt.x + dx, GRID_SIZE),
+                    y: snap(pt.y + dy, GRID_SIZE),
                   })),
                 };
               }
@@ -892,6 +983,7 @@ export default function App() {
         setSelectedWireId(null);
         setIsPartModalOpen(false);
         setIsAutoConnectOpen(false);
+        setIsSpiceModalOpen(false);
       }
     };
 
@@ -931,6 +1023,7 @@ export default function App() {
   });
 
   const selectedWireObj = wires.find((w) => w.id === selectedWireId) || null;
+  const axisTicks = Array.from({ length: 81 }, (_, i) => i);
 
   return (
     <div className="h-screen w-screen overflow-hidden select-none flex flex-col bg-workbench-bg text-slate-300 font-sans">
@@ -943,14 +1036,19 @@ export default function App() {
           </div>
           <div>
             <div className="flex items-center space-x-2">
-              <span id="brand-title" className="text-sm font-bold text-slate-100 tracking-wide font-mono">
+              <span
+                id="brand-title"
+                className="text-sm font-bold text-slate-100 tracking-wide font-mono"
+              >
                 IoTrace
               </span>
               <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-500/10 border border-blue-500/30 text-blue-400 font-semibold tracking-wider uppercase">
                 IoT CAD
               </span>
             </div>
-            <p className="text-[10px] text-slate-400">Circuit Interconnect &amp; Wiring Workbench</p>
+            <p className="text-[10px] text-slate-400">
+              Circuit Interconnect &amp; SPICE Workbench
+            </p>
           </div>
         </div>
 
@@ -969,7 +1067,7 @@ export default function App() {
             className="px-3 py-1.5 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-400 border border-emerald-500/40 rounded-md text-xs font-semibold flex items-center space-x-1.5 transition"
           >
             <Zap className="w-4 h-4" />
-            <span>Auto-Connect Block</span>
+            <span>Auto-Connect</span>
           </button>
 
           <div className="h-6 w-px bg-workbench-border mx-1" />
@@ -1013,15 +1111,21 @@ export default function App() {
               <ClipboardPaste className="w-4 h-4" />
             </button>
           </div>
-
           <div className="h-6 w-px bg-workbench-border mx-1" />
 
           {/* Wire Color Picker */}
           <div className="flex items-center space-x-1.5 bg-workbench-bg px-2.5 py-1 rounded-md border border-workbench-border">
-            <span className="text-[11px] text-slate-400 font-mono mr-1">Color:</span>
+            <span className="text-[11px] text-slate-400 font-mono mr-1">
+              Color:
+            </span>
             <div className="flex items-center space-x-1.5">
               {WIRE_PALETTE.map((c) => {
-                const displayHex = c.id === 'theme_bw' ? (printMode ? '#0f172a' : '#ffffff') : c.hex;
+                const displayHex =
+                  c.id === 'theme_bw'
+                    ? printMode
+                      ? '#0f172a'
+                      : '#ffffff'
+                    : c.hex;
                 return (
                   <button
                     key={c.id}
@@ -1039,7 +1143,9 @@ export default function App() {
                       }
                     }}
                     className={`w-4 h-4 rounded-full border border-slate-500/50 transition transform hover:scale-125 ${
-                      c.id === activeWireColor ? 'ring-2 ring-blue-400 scale-110' : ''
+                      c.id === activeWireColor
+                        ? 'ring-2 ring-blue-400 scale-110'
+                        : ''
                     }`}
                   />
                 );
@@ -1066,7 +1172,11 @@ export default function App() {
           </button>
           <button
             onClick={() => {
-              if (confirm('Clear entire wiring workbench? This will remove all parts and traces.')) {
+              if (
+                confirm(
+                  'Clear entire wiring workbench? This will remove all parts and traces.'
+                )
+              ) {
                 pushHistory();
                 setComponents([]);
                 setWires([]);
@@ -1085,6 +1195,18 @@ export default function App() {
         {/* Right Actions */}
         <div className="flex items-center space-x-2">
           <button
+            onClick={() => handleGenerateSpiceNetlist(true)}
+            disabled={isCompilingSpice}
+            className="px-2.5 py-1.5 rounded-md bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-xs font-semibold flex items-center space-x-1.5 transition"
+            title="Compile Strict SPICE Netlist with Grid Coordinates"
+          >
+            <FileCode2 className="w-4 h-4" />
+            <span className="hidden lg:inline font-mono">
+              {isCompilingSpice ? 'Compiling...' : 'SPICE Netlist'}
+            </span>
+          </button>
+
+          <button
             onClick={() => setIsNetlistOpen((o) => !o)}
             className="px-2.5 py-1.5 rounded-md bg-workbench-bg hover:bg-workbench-border border border-workbench-border text-slate-200 text-xs flex items-center space-x-1.5 transition"
           >
@@ -1100,11 +1222,17 @@ export default function App() {
             className="p-1.5 rounded-md bg-workbench-bg hover:bg-workbench-border border border-workbench-border text-slate-300 transition"
             title="Toggle Light / Dark Mode"
           >
-            {printMode ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+            {printMode ? (
+              <Moon className="w-4 h-4" />
+            ) : (
+              <Sun className="w-4 h-4" />
+            )}
           </button>
 
           <button
-            onClick={() => exportDiagramToPNG(components, wires, printMode, setBannerText)}
+            onClick={() =>
+              exportDiagramToPNG(components, wires, printMode, setBannerText)
+            }
             className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-md text-xs font-semibold flex items-center space-x-1.5 transition shadow"
           >
             <Camera className="w-4 h-4" />
@@ -1112,36 +1240,43 @@ export default function App() {
           </button>
         </div>
       </header>
+
       {/* WORKBENCH BODY */}
       <div className="flex-1 relative flex overflow-hidden">
-        {/* FLOATING CANVAS CONTROLS (BOTTOM-LEFT) */}
-        <div className="absolute bottom-4 left-4 z-20 flex items-center space-x-1.5 bg-workbench-panel/90 backdrop-blur-md border border-workbench-border rounded-lg p-1 shadow-xl text-slate-300">
-          <button
-            onClick={() => setZoom((z) => Number(Math.min(z + 0.1, 2.2).toFixed(2)))}
-            className="p-1.5 hover:bg-workbench-border rounded transition"
-            title="Zoom In"
-          >
-            <ZoomIn className="w-4 h-4" />
-          </button>
-          <span className="px-2 text-xs font-mono text-slate-200">{Math.round(zoom * 100)}%</span>
-          <button
-            onClick={() => setZoom((z) => Number(Math.max(z - 0.1, 0.4).toFixed(2)))}
-            className="p-1.5 hover:bg-workbench-border rounded transition"
-            title="Zoom Out"
-          >
-            <ZoomOut className="w-4 h-4" />
-          </button>
-          <div className="w-px h-4 bg-workbench-border mx-1" />
-          <button
-            onClick={() => {
-              setPan({ x: 50, y: 40 });
-              setZoom(1.0);
-            }}
-            className="p-1.5 hover:bg-workbench-border rounded transition"
-            title="Recenter Workbench View"
-          >
-            <Crosshair className="w-4 h-4" />
-          </button>
+        {/* FLOATING CANVAS CONTROLS & LIVE GRID COORDINATE READOUT (BOTTOM-LEFT) */}
+        <div className="absolute bottom-4 left-8 z-20 flex items-center space-x-2">
+          <div className="flex items-center space-x-1.5 bg-workbench-panel/90 backdrop-blur-md border border-workbench-border rounded-lg p-1 shadow-xl text-slate-300">
+            <button
+              onClick={() => setZoom((z) => Number(Math.min(z + 0.1, 2.2).toFixed(2)))}
+              className="p-1.5 hover:bg-workbench-border rounded transition"
+              title="Zoom In"
+            >
+              <ZoomIn className="w-4 h-4" />
+            </button>
+            <span className="px-2 text-xs font-mono text-slate-200">{Math.round(zoom * 100)}%</span>
+            <button
+              onClick={() => setZoom((z) => Number(Math.max(z - 0.1, 0.4).toFixed(2)))}
+              className="p-1.5 hover:bg-workbench-border rounded transition"
+              title="Zoom Out"
+            >
+              <ZoomOut className="w-4 h-4" />
+            </button>
+            <div className="w-px h-4 bg-workbench-border mx-1" />
+            <button
+              onClick={() => {
+                setPan({ x: 60, y: 60 });
+                setZoom(1.0);
+              }}
+              className="p-1.5 hover:bg-workbench-border rounded transition"
+              title="Recenter Workbench View"
+            >
+              <Crosshair className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="bg-workbench-panel/90 backdrop-blur-md border border-workbench-border rounded-lg px-3 py-1.5 shadow-xl text-xs font-mono text-cyan-300">
+            Grid: ({hoverGridCoord.gx}, {hoverGridCoord.gy})
+          </div>
         </div>
 
         {/* WIRING HINT TOAST (BOTTOM-CENTER) */}
@@ -1154,7 +1289,9 @@ export default function App() {
         <div
           ref={viewportRef}
           style={{
-            backgroundSize: `${20 * zoom}px ${20 * zoom}px`,
+            backgroundSize: `${100 * zoom}px ${100 * zoom}px, ${100 * zoom}px ${
+              100 * zoom
+            }px, ${20 * zoom}px ${20 * zoom}px, ${20 * zoom}px ${20 * zoom}px`,
             backgroundPosition: `${pan.x}px ${pan.y}px`,
           }}
           onMouseDown={(e) => {
@@ -1247,6 +1384,54 @@ export default function App() {
           }}
           className="w-full h-full workbench-grid relative overflow-hidden cursor-crosshair select-none"
         >
+          {/* NUMBERED X-AXIS RULER (TOP) */}
+          <div className="absolute top-0 left-0 right-0 h-5 bg-workbench-panel/85 border-b border-workbench-border z-20 pointer-events-none overflow-hidden">
+            {axisTicks.map((gx) => {
+              const screenX = pan.x + gx * GRID_SIZE * zoom;
+              if (screenX < 24 || screenX > 2600) return null;
+              const isMajor = gx % 5 === 0;
+              return (
+                <div
+                  key={`x-${gx}`}
+                  style={{ left: `${screenX}px` }}
+                  className="absolute top-0 bottom-0 flex flex-col items-center -translate-x-1/2"
+                >
+                  <span
+                    className={`text-[9px] font-mono leading-4 ${
+                      isMajor ? 'text-cyan-400 font-bold' : 'text-slate-500'
+                    }`}
+                  >
+                    {zoom >= 0.75 || isMajor ? gx : ''}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* NUMBERED Y-AXIS RULER (LEFT) */}
+          <div className="absolute top-5 left-0 bottom-0 w-6 bg-workbench-panel/85 border-r border-workbench-border z-20 pointer-events-none overflow-hidden">
+            {axisTicks.map((gy) => {
+              const screenY = pan.y + gy * GRID_SIZE * zoom - 20;
+              if (screenY < -10 || screenY > 1800) return null;
+              const isMajor = gy % 5 === 0;
+              return (
+                <div
+                  key={`y-${gy}`}
+                  style={{ top: `${screenY}px` }}
+                  className="absolute left-0 right-0 flex items-center justify-center -translate-y-1/2"
+                >
+                  <span
+                    className={`text-[9px] font-mono ${
+                      isMajor ? 'text-cyan-400 font-bold' : 'text-slate-500'
+                    }`}
+                  >
+                    {zoom >= 0.75 || isMajor ? gy : ''}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+
           {/* Scalable & Pannable World Space */}
           <div
             style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
@@ -1424,7 +1609,9 @@ export default function App() {
                         strokeWidth="3.5"
                         strokeLinecap="round"
                         strokeLinejoin="round"
-                        className={`wire-main-stroke ${isSelected ? 'wire-selected' : ''}`}
+                        className={`wire-main-stroke ${
+                          isSelected ? 'wire-selected' : ''
+                        }`}
                         pointerEvents="none"
                       />
                       <circle
@@ -1445,7 +1632,11 @@ export default function App() {
                         strokeWidth="1.5"
                         pointerEvents="none"
                       />
-                      {renderEndpointLabel(points[0], points[1], fromPinMeta?.label)}
+                      {renderEndpointLabel(
+                        points[0],
+                        points[1],
+                        fromPinMeta?.label
+                      )}
                       {renderEndpointLabel(
                         points[points.length - 1],
                         points[points.length - 2],
@@ -1459,7 +1650,10 @@ export default function App() {
               {/* Rubber-band active wire */}
               {wiring && wiring.currentCandidate && (
                 <path
-                  d={pointsToSmoothPath([...wiring.waypoints, wiring.currentCandidate], 10)}
+                  d={pointsToSmoothPath(
+                    [...wiring.waypoints, wiring.currentCandidate],
+                    10
+                  )}
                   fill="none"
                   stroke={getWireHex(activeWireColor, printMode)}
                   strokeWidth="3.5"
@@ -1486,34 +1680,38 @@ export default function App() {
               <g className="pointer-events-auto">
                 {selectedWireObj &&
                   selectedWireObj.manualWaypoints &&
-                  selectedWireObj.manualWaypoints.slice(1, -1).map((pt, idx) => {
-                    const realIdx = idx + 1;
-                    return (
-                      <circle
-                        key={realIdx}
-                        cx={pt.x}
-                        cy={pt.y}
-                        r="6"
-                        fill="#38bdf8"
-                        stroke="#ffffff"
-                        strokeWidth="2"
-                        className="wire-handle"
-                        onMouseDown={(e) => {
-                          e.stopPropagation();
-                          interactionRef.current.dragHandle = {
-                            wireId: selectedWireObj.id,
-                            index: realIdx,
-                            initialSnap: getSnapshot(),
-                          };
-                        }}
-                      />
-                    );
-                  })}
+                  selectedWireObj.manualWaypoints
+                    .slice(1, -1)
+                    .map((pt, idx) => {
+                      const realIdx = idx + 1;
+                      return (
+                        <circle
+                          key={realIdx}
+                          cx={pt.x}
+                          cy={pt.y}
+                          r="6"
+                          fill="#38bdf8"
+                          stroke="#ffffff"
+                          strokeWidth="2"
+                          className="wire-handle"
+                          onMouseDown={(e) => {
+                            e.stopPropagation();
+                            interactionRef.current.dragHandle = {
+                              wireId: selectedWireObj.id,
+                              index: realIdx,
+                              initialSnap: getSnapshot(),
+                            };
+                          }}
+                        />
+                      );
+                    })}
               </g>
             </svg>
-
             {/* LAYER 3: CLICKABLE PIN TERMINALS (z-25) */}
-            <div className="absolute inset-0 pointer-events-none" style={{ zIndex: 25 }}>
+            <div
+              className="absolute inset-0 pointer-events-none"
+              style={{ zIndex: 25 }}
+            >
               {components.map((comp) => {
                 const cat = CATALOG.find((c) => c.id === comp.catalogId);
                 if (!cat) return null;
@@ -1533,20 +1731,27 @@ export default function App() {
                   >
                     {cat.pins.map((pin) => {
                       const count = pinWireCounts[`${comp.id}:${pin.id}`] || 0;
+                      const absMeta = getPinAbsoluteCoords(
+                        comp.id,
+                        pin.id,
+                        components
+                      );
+                      const gx = absMeta?.gridX ?? toGridCoord(comp.x + pin.x);
+                      const gy = absMeta?.gridY ?? toGridCoord(comp.y + pin.y);
                       return (
                         <div
                           key={pin.id}
                           style={{ left: `${pin.x}px`, top: `${pin.y}px` }}
-                          title={`${pin.name} (${pin.type}) - Click to connect wire`}
+                          title={`${pin.name} (${pin.type}) @ Grid(${gx}, ${gy})`}
                           onMouseEnter={() =>
                             setBannerText(
-                              `Terminal: ${comp.customName} → ${pin.name} [${pin.type}] (Multiple wires allowed)`
+                              `Terminal: ${comp.customName} → ${pin.name} [${pin.type}] @ Grid(${gx}, ${gy})`
                             )
                           }
                           onMouseLeave={() => {
                             if (!wiring) {
                               setBannerText(
-                                'Shift+Click or Shift+Drag to multi-select. Drag group to move together.'
+                                'Strict 20px Graph Grid active. Click "SPICE Netlist" to compile.'
                               );
                             }
                           }}
@@ -1662,26 +1867,36 @@ export default function App() {
                       </button>
                     </div>
                     <div className="space-y-1 text-[11px]">
-                      <div className="flex items-center space-x-1.5 truncate">
-                        <span className="text-slate-500 font-sans text-[10px]">
-                          FROM:
-                        </span>
-                        <span className="text-blue-400 font-bold truncate">
-                          {from ? from.compName : '?'}
-                        </span>
-                        <span className="text-slate-400 truncate">
-                          ({from ? from.name : '?'})
+                      <div className="flex items-center justify-between space-x-1">
+                        <div className="truncate">
+                          <span className="text-slate-500 font-sans text-[10px] mr-1">
+                            FROM:
+                          </span>
+                          <span className="text-blue-400 font-bold">
+                            {from ? from.compName : '?'}
+                          </span>
+                          <span className="text-slate-400 ml-1">
+                            ({from ? from.label : '?'})
+                          </span>
+                        </div>
+                        <span className="text-[10px] text-cyan-400 flex-shrink-0">
+                          [{from ? `${from.gridX},${from.gridY}` : '0,0'}]
                         </span>
                       </div>
-                      <div className="flex items-center space-x-1.5 truncate">
-                        <span className="text-slate-500 font-sans text-[10px]">
-                          TO:
-                        </span>
-                        <span className="text-emerald-400 font-bold truncate">
-                          {to ? to.compName : '?'}
-                        </span>
-                        <span className="text-slate-400 truncate">
-                          ({to ? to.name : '?'})
+                      <div className="flex items-center justify-between space-x-1">
+                        <div className="truncate">
+                          <span className="text-slate-500 font-sans text-[10px] mr-1">
+                            TO:
+                          </span>
+                          <span className="text-emerald-400 font-bold">
+                            {to ? to.compName : '?'}
+                          </span>
+                          <span className="text-slate-400 ml-1">
+                            ({to ? to.label : '?'})
+                          </span>
+                        </div>
+                        <span className="text-[10px] text-cyan-400 flex-shrink-0">
+                          [{to ? `${to.gridX},${to.gridY}` : '0,0'}]
                         </span>
                       </div>
                     </div>
@@ -1691,20 +1906,129 @@ export default function App() {
             )}
           </div>
 
-          <div className="p-3 bg-workbench-panelHeader border-t border-workbench-border text-[11px] font-mono text-slate-400 flex items-center justify-between">
-            <span>{wires.length} Connections</span>
-            <button
-              onClick={() =>
-                exportNetlistTablePNG(components, wires, printMode, setBannerText)
-              }
-              className="px-2.5 py-1 bg-blue-600 hover:bg-blue-500 text-white rounded font-sans text-xs font-semibold flex items-center space-x-1.5 transition"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>Export Table PNG</span>
-            </button>
+          <div className="p-3 bg-workbench-panelHeader border-t border-workbench-border space-y-2">
+            <div className="flex items-center justify-between text-[11px] font-mono text-slate-400">
+              <span>{wires.length} Connections</span>
+              <button
+                onClick={() => handleGenerateSpiceNetlist(true)}
+                className="px-2.5 py-1 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 rounded font-sans text-xs font-semibold flex items-center space-x-1 transition"
+              >
+                <FileCode2 className="w-3.5 h-3.5" />
+                <span>Generate SPICE</span>
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                onClick={async () => {
+                  const data = await handleGenerateSpiceNetlist(false);
+                  exportNetlistCSV(
+                    components,
+                    wires,
+                    data?.csv_rows || spiceCsvRows,
+                    setBannerText
+                  );
+                }}
+                className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded font-sans text-xs font-semibold flex items-center justify-center space-x-1.5 transition"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                <span>Export CSV</span>
+              </button>
+              <button
+                onClick={() =>
+                  exportNetlistTablePNG(
+                    components,
+                    wires,
+                    printMode,
+                    setBannerText
+                  )
+                }
+                className="px-2.5 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded font-sans text-xs font-semibold flex items-center justify-center space-x-1.5 transition"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Table PNG</span>
+              </button>
+            </div>
           </div>
         </aside>
       </div>
+      {/* MODAL: STRICT SPICE NETLIST GENERATOR */}
+      {isSpiceModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-workbench-panel border border-workbench-borderLight rounded-xl shadow-2xl w-full max-w-3xl max-h-[88vh] flex flex-col overflow-hidden">
+            <div className="p-4 bg-workbench-panelHeader border-b border-workbench-border flex items-center justify-between">
+              <div className="flex items-center space-x-2.5">
+                <FileCode2 className="w-5 h-5 text-amber-400" />
+                <div>
+                  <h2 className="text-sm font-bold text-slate-100">
+                    Compiled SPICE Netlist (.cir)
+                  </h2>
+                  <p className="text-[11px] font-mono text-slate-400">
+                    {spiceStats.nodes} Electrical Nodes | {spiceStats.traces} Wire Traces | 1 Grid Unit = 20px
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setIsSpiceModalOpen(false)}
+                className="p-1.5 rounded-lg hover:bg-workbench-border text-slate-400 hover:text-slate-100"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 bg-[#07090e]">
+              <pre className="text-xs font-mono text-emerald-300 leading-relaxed whitespace-pre overflow-x-auto select-text">
+                {spiceNetlistText || '* No SPICE netlist generated yet.'}
+              </pre>
+            </div>
+
+            <div className="p-3.5 bg-workbench-panelHeader border-t border-workbench-border flex flex-wrap items-center justify-between gap-2">
+              <button
+                onClick={() => {
+                  navigator.clipboard.writeText(spiceNetlistText);
+                  setSpiceCopied(true);
+                  setTimeout(() => setSpiceCopied(false), 2000);
+                  setBannerText('Copied SPICE netlist to clipboard!');
+                }}
+                className="px-3 py-1.5 rounded-md bg-workbench-bg hover:bg-workbench-border border border-workbench-border text-slate-200 text-xs font-semibold flex items-center space-x-1.5 transition"
+              >
+                {spiceCopied ? (
+                  <Check className="w-4 h-4 text-emerald-400" />
+                ) : (
+                  <Copy className="w-4 h-4" />
+                )}
+                <span>{spiceCopied ? 'Copied!' : 'Copy SPICE'}</span>
+              </button>
+
+              <div className="flex items-center space-x-2">
+                <button
+                  onClick={() =>
+                    exportNetlistCSV(
+                      components,
+                      wires,
+                      spiceCsvRows,
+                      setBannerText
+                    )
+                  }
+                  className="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center space-x-1.5 transition"
+                >
+                  <FileSpreadsheet className="w-4 h-4" />
+                  <span>Download .CSV</span>
+                </button>
+                <button
+                  onClick={() =>
+                    downloadSpiceFile(spiceNetlistText, setBannerText)
+                  }
+                  className="px-3.5 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold flex items-center space-x-1.5 transition"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Download .CIR</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* MODAL: ADD COMPONENT DIALOG */}
       {isPartModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center">
@@ -1784,7 +2108,7 @@ export default function App() {
                         {item.desc}
                       </div>
                       <div className="text-[9px] text-slate-500 font-mono mt-1">
-                        {item.pins.length} Terminals
+                        {item.pins.length} Terminals • {item.width}x{item.height}px
                       </div>
                     </div>
                   </div>
@@ -1987,4 +2311,3 @@ export default function App() {
     </div>
   );
 }
-

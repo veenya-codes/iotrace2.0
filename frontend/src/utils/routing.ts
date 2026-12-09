@@ -1,5 +1,7 @@
 import { CATALOG, getWireHex } from '../data/catalog';
 
+export const GRID_SIZE = 20;
+
 export interface Point {
   x: number;
   y: number;
@@ -22,8 +24,28 @@ export interface WireConnection {
   manualWaypoints?: Point[] | null;
 }
 
-export function snap(val: number, step = 10): number {
+export interface SpiceCsvRow {
+  trace: number;
+  spiceNode: number;
+  fromDesignator: string;
+  fromComponent: string;
+  fromPin: string;
+  fromGridX: number;
+  fromGridY: number;
+  toDesignator: string;
+  toComponent: string;
+  toPin: string;
+  toGridX: number;
+  toGridY: number;
+  wireColor: string;
+}
+
+export function snap(val: number, step = GRID_SIZE): number {
   return Math.round(val / step) * step;
+}
+
+export function toGridCoord(px: number): number {
+  return Math.round(px / GRID_SIZE);
 }
 
 export function calculateManhattanSegment(
@@ -31,8 +53,8 @@ export function calculateManhattanSegment(
   mouse: Point,
   forcedAxis: 'H' | 'V' | null
 ): { point: Point; axis: 'H' | 'V' } {
-  const mx = snap(mouse.x, 10);
-  const my = snap(mouse.y, 10);
+  const mx = snap(mouse.x, GRID_SIZE);
+  const my = snap(mouse.y, GRID_SIZE);
 
   if (forcedAxis === 'H') {
     return { point: { x: mx, y: lastPt.y }, axis: 'H' };
@@ -106,13 +128,52 @@ export function getPinAbsoluteCoords(
   const rx = (pin.x - cx) * Math.cos(rad) - (pin.y - cy) * Math.sin(rad) + cx;
   const ry = (pin.x - cx) * Math.sin(rad) + (pin.y - cy) * Math.cos(rad) + cy;
 
+  const absX = comp.x + rx;
+  const absY = comp.y + ry;
+
   return {
-    x: comp.x + rx,
-    y: comp.y + ry,
+    x: absX,
+    y: absY,
+    gridX: toGridCoord(absX),
+    gridY: toGridCoord(absY),
     name: pin.name,
     label: pin.label,
     type: pin.type,
     compName: comp.customName || cat.name,
+  };
+}
+
+export function buildSpiceCompilePayload(
+  components: CanvasComponent[],
+  wires: WireConnection[]
+) {
+  return {
+    components: components.map((comp) => {
+      const cat = CATALOG.find((item) => item.id === comp.catalogId);
+      const pinsMeta = (cat?.pins || []).map((p) => {
+        const coords = getPinAbsoluteCoords(comp.id, p.id, components);
+        return {
+          id: p.id,
+          name: p.name,
+          label: p.label,
+          type: p.type,
+          absX: coords ? coords.x : comp.x + p.x,
+          absY: coords ? coords.y : comp.y + p.y,
+          gridX: coords ? coords.gridX : toGridCoord(comp.x + p.x),
+          gridY: coords ? coords.gridY : toGridCoord(comp.y + p.y),
+        };
+      });
+      return {
+        id: comp.id,
+        catalogId: comp.catalogId,
+        customName: comp.customName,
+        x: comp.x,
+        y: comp.y,
+        rotation: comp.rotation || 0,
+        pins: pinsMeta,
+      };
+    }),
+    wires,
   };
 }
 export function getWireRenderPoints(
@@ -154,6 +215,124 @@ export function getConnectedPinSetForComponent(
     if (w.to.compId === compId) set.add(w.to.pinId);
   });
   return set;
+}
+
+export function exportNetlistCSV(
+  components: CanvasComponent[],
+  wires: WireConnection[],
+  csvRowsFromBackend: SpiceCsvRow[] | null,
+  onStatus: (msg: string) => void
+) {
+  if (wires.length === 0) {
+    onStatus('Netlist is empty — connect at least one wire first.');
+    return;
+  }
+
+  const headers = [
+    'Trace #',
+    'SPICE Node',
+    'Source Designator',
+    'Source Component',
+    'Source Pin',
+    'Source Grid X',
+    'Source Grid Y',
+    'Dest Designator',
+    'Dest Component',
+    'Dest Pin',
+    'Dest Grid X',
+    'Dest Grid Y',
+    'Wire Color',
+  ];
+
+  const rows =
+    csvRowsFromBackend && csvRowsFromBackend.length > 0
+      ? csvRowsFromBackend.map((r) => [
+          r.trace,
+          r.spiceNode,
+          r.fromDesignator,
+          r.fromComponent,
+          r.fromPin,
+          r.fromGridX,
+          r.fromGridY,
+          r.toDesignator,
+          r.toComponent,
+          r.toPin,
+          r.toGridX,
+          r.toGridY,
+          r.wireColor.toUpperCase(),
+        ])
+      : wires.map((w, idx) => {
+          const from = getPinAbsoluteCoords(
+            w.from.compId,
+            w.from.pinId,
+            components
+          );
+          const to = getPinAbsoluteCoords(w.to.compId, w.to.pinId, components);
+          const fallbackNode = from
+            ? from.gridX * 1000 + from.gridY
+            : 100001 + idx;
+          return [
+            idx + 1,
+            fallbackNode,
+            'X?',
+            from?.compName || 'Unknown',
+            from?.name || '?',
+            from?.gridX ?? 0,
+            from?.gridY ?? 0,
+            'X?',
+            to?.compName || 'Unknown',
+            to?.name || '?',
+            to?.gridX ?? 0,
+            to?.gridY ?? 0,
+            w.color.toUpperCase(),
+          ];
+        });
+
+  const escapeCsv = (val: string | number) => {
+    const str = String(val);
+    if (str.includes(',') || str.includes('"') || str.includes('\n')) {
+      return `"${str.replace(/"/g, '""')}"`;
+    }
+    return str;
+  };
+
+  const csvContent = [
+    headers.map(escapeCsv).join(','),
+    ...rows.map((r) => r.map(escapeCsv).join(',')),
+  ].join('\n');
+
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `iotrace_netlist_${Date.now()}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+
+  onStatus('Exported Netlist CSV with Grid Coordinates & SPICE Nodes!');
+}
+
+export function downloadSpiceFile(
+  spiceText: string,
+  onStatus: (msg: string) => void
+) {
+  if (!spiceText.trim()) {
+    onStatus('Generate the SPICE netlist first before downloading.');
+    return;
+  }
+  const blob = new Blob([spiceText], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `iotrace_circuit_${Date.now()}.cir`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+
+  onStatus('Downloaded SPICE Netlist (.cir)!');
 }
 
 export function exportDiagramToPNG(
@@ -210,16 +389,28 @@ export function exportDiagramToPNG(
   const h = Math.max(200, maxY - minY);
   const exportScale = 3;
 
+  const minorStroke = printMode
+    ? 'rgba(148, 163, 184, 0.18)'
+    : 'rgba(148, 163, 184, 0.08)';
+  const majorStroke = printMode
+    ? 'rgba(100, 116, 139, 0.32)'
+    : 'rgba(148, 163, 184, 0.18)';
+
   let svgContent = `
-    <svg xmlns="http://w3.org" width="${w * exportScale}" height="${h * exportScale}" viewBox="${minX} ${minY} ${w} ${h}">
+    <svg xmlns="http://www.w3.org/2000/svg" width="${w * exportScale}" height="${h * exportScale}" viewBox="${minX} ${minY} ${w} ${h}">
       <defs>
-        <pattern id="grid-pat" width="20" height="20" patternUnits="userSpaceOnUse">
-          <circle cx="10" cy="10" r="1.2" fill="${printMode ? '#cbd5e1' : 'rgba(255,255,255,0.12)'}" />
+        <pattern id="minor-grid" width="20" height="20" patternUnits="userSpaceOnUse">
+          <path d="M 20 0 L 0 0 0 20" fill="none" stroke="${minorStroke}" stroke-width="1" />
+        </pattern>
+        <pattern id="major-grid" width="100" height="100" patternUnits="userSpaceOnUse">
+          <path d="M 100 0 L 0 0 0 100" fill="none" stroke="${majorStroke}" stroke-width="1.2" />
         </pattern>
       </defs>
       <rect x="${minX}" y="${minY}" width="${w}" height="${h}" fill="${printMode ? '#f8fafc' : '#0b0d13'}" />
-      <rect x="${minX}" y="${minY}" width="${w}" height="${h}" fill="url(#grid-pat)" />
+      <rect x="${minX}" y="${minY}" width="${w}" height="${h}" fill="url(#minor-grid)" />
+      <rect x="${minX}" y="${minY}" width="${w}" height="${h}" fill="url(#major-grid)" />
   `;
+
 
   components.forEach((c) => {
     const cat = CATALOG.find((item) => item.id === c.catalogId);
@@ -245,8 +436,16 @@ export function exportDiagramToPNG(
     const p1 = points[0];
     const p2 = points[points.length - 1];
 
-    const fromPinMeta = getPinAbsoluteCoords(wire.from.compId, wire.from.pinId, components);
-    const toPinMeta = getPinAbsoluteCoords(wire.to.compId, wire.to.pinId, components);
+    const fromPinMeta = getPinAbsoluteCoords(
+      wire.from.compId,
+      wire.from.pinId,
+      components
+    );
+    const toPinMeta = getPinAbsoluteCoords(
+      wire.to.compId,
+      wire.to.pinId,
+      components
+    );
 
     const buildLabelSVG = (ptStart: Point, ptNext: Point, textStr?: string) => {
       if (!textStr) return '';
@@ -296,7 +495,9 @@ export function exportDiagramToPNG(
 
   svgContent += `</svg>`;
 
-  const svgBlob = new Blob([svgContent], { type: 'image/svg+xml;charset=utf-8' });
+  const svgBlob = new Blob([svgContent], {
+    type: 'image/svg+xml;charset=utf-8',
+  });
   const url = URL.createObjectURL(svgBlob);
   const img = new Image();
 
@@ -323,7 +524,6 @@ export function exportDiagramToPNG(
 
   img.src = url;
 }
-
 export function exportNetlistTablePNG(
   components: CanvasComponent[],
   wires: WireConnection[],
@@ -339,8 +539,10 @@ export function exportNetlistTablePNG(
     '#',
     'Source Component',
     'Source Pin',
+    'Src Grid',
     'Destination Component',
     'Destination Pin',
+    'Dest Grid',
     'Trace Color',
   ];
   const rows = wires.map((w, idx) => {
@@ -357,8 +559,10 @@ export function exportNetlistTablePNG(
         String(idx + 1),
         from?.compName || 'Unknown',
         from?.name || '?',
+        from ? `(${from.gridX},${from.gridY})` : '(0,0)',
         to?.compName || 'Unknown',
         to?.name || '?',
+        to ? `(${to.gridX},${to.gridY})` : '(0,0)',
         colorLabel,
       ],
       hex: getWireHex(w.color, printMode),
@@ -380,10 +584,10 @@ export function exportNetlistTablePNG(
     let maxW = tCtx.measureText(h).width;
     rows.forEach((r) => {
       const w =
-        tCtx.measureText(r.cells[colIdx]).width + (colIdx === 5 ? 24 : 0);
+        tCtx.measureText(r.cells[colIdx]).width + (colIdx === 7 ? 24 : 0);
       if (w > maxW) maxW = w;
     });
-    return Math.ceil(maxW + 32);
+    return Math.ceil(maxW + 28);
   });
 
   const totalTableWidth = colWidths.reduce((a, b) => a + b, 0);
@@ -414,11 +618,11 @@ export function exportNetlistTablePNG(
 
   ctx.fillStyle = textPrimary;
   ctx.font = 'bold 18px "JetBrains Mono", monospace';
-  ctx.fillText('WIRING NETLIST', padX, 32);
+  ctx.fillText('WIRING NETLIST (GRID COORDINATES)', padX, 32);
 
   ctx.fillStyle = textMuted;
   ctx.font = '12px "Inter", sans-serif';
-  ctx.fillText(`Total Connections: ${rows.length}`, padX, 52);
+  ctx.fillText(`Total Connections: ${rows.length} | 1 Grid Unit = 20px`, padX, 52);
 
   let curY = headerHeight;
   ctx.fillStyle = bgHeader;
@@ -433,7 +637,7 @@ export function exportNetlistTablePNG(
   ctx.textBaseline = 'middle';
 
   headers.forEach((h, i) => {
-    ctx.fillText(h, curX + 14, curY + tableHeaderHeight / 2);
+    ctx.fillText(h, curX + 12, curY + tableHeaderHeight / 2);
     if (i > 0) {
       ctx.beginPath();
       ctx.moveTo(curX, curY);
@@ -462,10 +666,10 @@ export function exportNetlistTablePNG(
         ctx.stroke();
       }
 
-      if (cIdx === 5) {
+      if (cIdx === 7) {
         ctx.fillStyle = row.hex;
         ctx.beginPath();
-        ctx.arc(cellX + 18, curY + rowHeight / 2, 5, 0, Math.PI * 2);
+        ctx.arc(cellX + 16, curY + rowHeight / 2, 5, 0, Math.PI * 2);
         ctx.fill();
         ctx.strokeStyle = printMode ? '#64748b' : '#ffffff';
         ctx.lineWidth = 1;
@@ -473,10 +677,10 @@ export function exportNetlistTablePNG(
         ctx.strokeStyle = borderCol;
 
         ctx.fillStyle = textPrimary;
-        ctx.fillText(val, cellX + 30, curY + rowHeight / 2);
+        ctx.fillText(val, cellX + 28, curY + rowHeight / 2);
       } else {
         ctx.fillStyle = cIdx === 0 ? textMuted : textPrimary;
-        ctx.fillText(val, cellX + 14, curY + rowHeight / 2);
+        ctx.fillText(val, cellX + 12, curY + rowHeight / 2);
       }
 
       cellX += colWidths[cIdx];
